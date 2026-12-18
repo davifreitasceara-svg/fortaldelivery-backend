@@ -217,6 +217,11 @@ pub async fn ensure_access_tables(db: &sqlx::MySqlPool) {
     .execute(db)
     .await;
     let _ = sqlx::query(
+        "ALTER TABLE deliv_user_cliente ADD COLUMN IF NOT EXISTS password_plain VARCHAR(120) NOT NULL DEFAULT ''",
+    )
+    .execute(db)
+    .await;
+    let _ = sqlx::query(
         "ALTER TABLE deliv_user_cliente ADD COLUMN IF NOT EXISTS kds_sector VARCHAR(40) NOT NULL DEFAULT ''",
     )
     .execute(db)
@@ -622,6 +627,7 @@ struct StoreUserRow {
     ativo: i32,
     kds_sector: String,
     kds_category_ids: String,
+    password_plain: String,
 }
 
 #[derive(Serialize)]
@@ -635,6 +641,7 @@ struct StoreUserDto {
     ativo: i32,
     kds_sector: String,
     kds_category_ids: Vec<i32>,
+    password_plain: String,
 }
 
 #[derive(Deserialize)]
@@ -685,7 +692,8 @@ async fn list_store_users(
                COALESCE(p.nome, 'Administrador') AS profile_name,
                CAST(COALESCE(u.user_ativo, 1) AS SIGNED) AS ativo,
                COALESCE(u.kds_sector, '') AS kds_sector,
-               COALESCE(u.kds_category_ids, '[]') AS kds_category_ids
+               COALESCE(u.kds_category_ids, '[]') AS kds_category_ids,
+               COALESCE(u.password_plain, '') AS password_plain
         FROM deliv_user_cliente AS u
         LEFT JOIN deliv_access_profiles AS p ON p.id = u.profile_id
         WHERE u.cliente_id = ? AND u.role != 'master'
@@ -708,6 +716,7 @@ async fn list_store_users(
             ativo: r.ativo,
             kds_sector: r.kds_sector,
             kds_category_ids: serde_json::from_str(&r.kds_category_ids).unwrap_or_default(),
+            password_plain: r.password_plain,
         })
         .collect();
 
@@ -754,7 +763,8 @@ async fn create_store_user(
         ));
     }
 
-    let hash = md5_hex(p.password.trim());
+    let plain_pwd = p.password.trim();
+    let hash = md5_hex(plain_pwd);
     let role_str = if p.profile_id.is_some() { "operador" } else { "admin" };
     let kds_sector = match p.kds_sector.trim() {
         "cozinha" | "bebidas" | "categorias" => p.kds_sector.trim(),
@@ -765,14 +775,15 @@ async fn create_store_user(
     let res = sqlx::query(
         r#"
         INSERT INTO deliv_user_cliente
-            (cliente_id, nome, username, password, role, profile_id, user_ativo, kds_sector, kds_category_ids)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+            (cliente_id, nome, username, password, password_plain, role, profile_id, user_ativo, kds_sector, kds_category_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
         "#,
     )
     .bind(claims.cliente_id)
     .bind(nome)
     .bind(&username)
     .bind(&hash)
+    .bind(plain_pwd)
     .bind(role_str)
     .bind(p.profile_id)
     .bind(kds_sector)
@@ -853,7 +864,7 @@ async fn update_store_user(
         sqlx::query(
             r#"
             UPDATE deliv_user_cliente
-            SET nome = ?, username = ?, password = ?, profile_id = ?, user_ativo = ?,
+            SET nome = ?, username = ?, password = ?, password_plain = ?, profile_id = ?, user_ativo = ?,
                 kds_sector = ?, kds_category_ids = ?
             WHERE id = ? AND cliente_id = ?
             "#,
@@ -861,6 +872,7 @@ async fn update_store_user(
         .bind(nome)
         .bind(&username)
         .bind(&hash)
+        .bind(pwd)
         .bind(p.profile_id)
         .bind(if p.ativo != 0 { 1 } else { 0 })
         .bind(kds_sector)
