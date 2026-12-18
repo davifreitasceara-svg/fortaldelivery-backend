@@ -1,6 +1,7 @@
 pub mod access;
 pub mod auth;
 pub mod cadastros;
+pub mod cash_register;
 pub mod chatbot;
 pub mod dashboard;
 pub mod engagement;

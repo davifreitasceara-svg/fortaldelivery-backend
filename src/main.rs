@@ -72,7 +72,8 @@ async fn main() {
                 .merge(routes::ifood::router())
                 .merge(routes::payment_gateway::admin_router())
                 .merge(routes::chatbot::admin_router())
-                .merge(routes::engagement::admin_router()),
+                .merge(routes::engagement::admin_router())
+                .merge(routes::cash_register::router()),
         )
         .nest(
             "/api/public",
