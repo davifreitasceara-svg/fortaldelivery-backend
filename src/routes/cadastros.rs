@@ -1618,6 +1618,12 @@ pub struct StorefrontTheme {
     pub surface_mode: String, // "light" | "dark"
     #[serde(default = "default_card_layout")]
     pub card_layout: String, // "list" | "grid"
+    #[serde(default = "default_category_style")]
+    pub category_style: String, // "circles" | "tabs"
+    #[serde(default)]
+    pub category_all_img: String,
+    #[serde(default)]
+    pub category_combos_img: String,
     #[serde(default = "default_button_radius")]
     pub button_radius: String, // "rounded" | "sharp" | "pill"
     #[serde(default)]
@@ -1674,6 +1680,9 @@ fn default_surface_mode() -> String {
 fn default_card_layout() -> String {
     "list".to_string()
 }
+fn default_category_style() -> String {
+    "circles".to_string()
+}
 fn default_button_radius() -> String {
     "rounded".to_string()
 }
@@ -1699,6 +1708,9 @@ impl Default for StorefrontTheme {
             primary_color: default_primary_color(),
             surface_mode: default_surface_mode(),
             card_layout: default_card_layout(),
+            category_style: default_category_style(),
+            category_all_img: String::new(),
+            category_combos_img: String::new(),
             button_radius: default_button_radius(),
             banner_enabled: false,
             banner_text: String::new(),

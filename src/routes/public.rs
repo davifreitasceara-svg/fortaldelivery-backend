@@ -120,6 +120,7 @@ struct PublicCategoryDto {
     display_mode: String,
     is_combo_cat: i32,
     cat_emoji: String,
+    cat_img: String,
 }
 
 #[derive(FromRow)]
@@ -385,7 +386,8 @@ async fn get_storefront(
                CAST(COALESCE(c.show_img, 1) AS SIGNED) AS show_img,
                COALESCE(cfg.display_mode, 'default') AS display_mode,
                CAST(COALESCE(cfg.is_combo_cat, 0) AS SIGNED) AS is_combo_cat,
-               COALESCE(cfg.cat_emoji, '') AS cat_emoji
+               COALESCE(cfg.cat_emoji, '') AS cat_emoji,
+               COALESCE(cfg.cat_img, '') AS cat_img
         FROM deliv_categorias AS c
         LEFT JOIN deliv_categoria_config AS cfg ON cfg.cat_id = c.cat_id
         WHERE c.cliente_id = ? AND c.cat_disponivel = 1

@@ -74,6 +74,7 @@ pub async fn ensure_category_config_table(db: &sqlx::MySqlPool) {
             display_mode VARCHAR(20) NOT NULL DEFAULT 'default',
             is_combo_cat TINYINT(1) NOT NULL DEFAULT 0,
             cat_emoji VARCHAR(16) NULL,
+            cat_img VARCHAR(255) NULL,
             INDEX idx_cat_cfg_cliente (cliente_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
@@ -82,6 +83,11 @@ pub async fn ensure_category_config_table(db: &sqlx::MySqlPool) {
     .await;
     let _ = sqlx::query(
         "ALTER TABLE deliv_categoria_config ADD COLUMN IF NOT EXISTS cat_emoji VARCHAR(16) NULL",
+    )
+    .execute(db)
+    .await;
+    let _ = sqlx::query(
+        "ALTER TABLE deliv_categoria_config ADD COLUMN IF NOT EXISTS cat_img VARCHAR(255) NULL",
     )
     .execute(db)
     .await;
@@ -97,6 +103,7 @@ struct CategoryDto {
     display_mode: String,
     is_combo_cat: i32,
     cat_emoji: String,
+    cat_img: String,
     prd_count: i64,
 }
 
@@ -109,6 +116,7 @@ struct CategoryPayload {
     display_mode: Option<String>,
     is_combo_cat: Option<i32>,
     cat_emoji: Option<String>,
+    cat_img: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +126,7 @@ struct CategoryTogglePayload {
     display_mode: Option<String>,
     is_combo_cat: Option<i32>,
     cat_emoji: Option<String>,
+    cat_img: Option<String>,
 }
 
 async fn list_categories(
@@ -135,13 +144,14 @@ async fn list_categories(
                COALESCE(cfg.display_mode, 'default') AS display_mode,
                CAST(COALESCE(cfg.is_combo_cat, 0) AS SIGNED) AS is_combo_cat,
                COALESCE(cfg.cat_emoji, '') AS cat_emoji,
+               COALESCE(cfg.cat_img, '') AS cat_img,
                COUNT(p.prd_id) AS prd_count
         FROM deliv_categorias AS c
         LEFT JOIN deliv_categoria_config AS cfg ON cfg.cat_id = c.cat_id
         LEFT JOIN deliv_produtos AS p
           ON p.prd_categoria = c.cat_id AND p.cliente_id = c.cliente_id AND p.visible = 1
         WHERE c.cliente_id = ?
-        GROUP BY c.cat_id, c.cat_descr, c.cat_disponivel, c.cat_prioridade, c.show_img, cfg.display_mode, cfg.is_combo_cat, cfg.cat_emoji
+        GROUP BY c.cat_id, c.cat_descr, c.cat_disponivel, c.cat_prioridade, c.show_img, cfg.display_mode, cfg.is_combo_cat, cfg.cat_emoji, cfg.cat_img
         ORDER BY c.cat_prioridade DESC, c.cat_descr ASC
         "#,
     )
@@ -170,6 +180,7 @@ async fn create_category(
     };
     let is_combo_cat = if payload.is_combo_cat.unwrap_or(0) == 1 { 1 } else { 0 };
     let cat_emoji = payload.cat_emoji.as_deref().unwrap_or("").trim().to_string();
+    let cat_img = payload.cat_img.as_deref().unwrap_or("").trim().to_string();
 
     let res = sqlx::query(
         "INSERT INTO deliv_categorias (cliente_id, cat_descr, cat_disponivel, cat_prioridade, show_img) VALUES (?, ?, ?, ?, ?)",
@@ -184,13 +195,14 @@ async fn create_category(
 
     let new_cat_id = res.last_insert_id() as i32;
     let _ = sqlx::query(
-        "INSERT INTO deliv_categoria_config (cat_id, cliente_id, display_mode, is_combo_cat, cat_emoji) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE display_mode = VALUES(display_mode), is_combo_cat = VALUES(is_combo_cat), cat_emoji = VALUES(cat_emoji)",
+        "INSERT INTO deliv_categoria_config (cat_id, cliente_id, display_mode, is_combo_cat, cat_emoji, cat_img) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE display_mode = VALUES(display_mode), is_combo_cat = VALUES(is_combo_cat), cat_emoji = VALUES(cat_emoji), cat_img = VALUES(cat_img)",
     )
     .bind(new_cat_id)
     .bind(claims.cliente_id)
     .bind(&display_mode)
     .bind(is_combo_cat)
     .bind(&cat_emoji)
+    .bind(&cat_img)
     .execute(&state.db)
     .await;
 
@@ -203,6 +215,7 @@ async fn create_category(
         display_mode,
         is_combo_cat,
         cat_emoji,
+        cat_img,
         prd_count: 0,
     }))
 }
@@ -246,6 +259,17 @@ async fn update_category(
         .bind(claims.cliente_id)
         .bind(mode)
         .bind(is_combo)
+        .execute(&state.db)
+        .await;
+    }
+    if let Some(ref img) = payload.cat_img {
+        let clean = img.trim();
+        let _ = sqlx::query(
+            "INSERT INTO deliv_categoria_config (cat_id, cliente_id, display_mode, is_combo_cat, cat_img) VALUES (?, ?, 'default', 0, ?) ON DUPLICATE KEY UPDATE cat_img = VALUES(cat_img)",
+        )
+        .bind(id)
+        .bind(claims.cliente_id)
+        .bind(clean)
         .execute(&state.db)
         .await;
     }
@@ -303,6 +327,17 @@ async fn toggle_category(
         let clean = emoji.trim();
         let _ = sqlx::query(
             "INSERT INTO deliv_categoria_config (cat_id, cliente_id, display_mode, is_combo_cat, cat_emoji) VALUES (?, ?, 'default', 0, ?) ON DUPLICATE KEY UPDATE cat_emoji = VALUES(cat_emoji)",
+        )
+        .bind(id)
+        .bind(claims.cliente_id)
+        .bind(clean)
+        .execute(&state.db)
+        .await;
+    }
+    if let Some(ref img) = payload.cat_img {
+        let clean = img.trim();
+        let _ = sqlx::query(
+            "INSERT INTO deliv_categoria_config (cat_id, cliente_id, display_mode, is_combo_cat, cat_img) VALUES (?, ?, 'default', 0, ?) ON DUPLICATE KEY UPDATE cat_img = VALUES(cat_img)",
         )
         .bind(id)
         .bind(claims.cliente_id)
