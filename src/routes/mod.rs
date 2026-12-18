@@ -1,0 +1,12 @@
+pub mod access;
+pub mod auth;
+pub mod cadastros;
+pub mod chatbot;
+pub mod dashboard;
+pub mod engagement;
+pub mod ifood;
+pub mod menu;
+pub mod orders;
+pub mod payment_gateway;
+pub mod public;
+pub mod reports_settings;
