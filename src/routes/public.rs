@@ -240,9 +240,22 @@ struct PublicPaymentConfigDto {
 }
 
 #[derive(Serialize)]
+pub struct BusinessHourDayDto {
+    day_index: usize,
+    day_name: String,
+    enabled: bool,
+    open: String,
+    close: String,
+    is_today: bool,
+}
+
+#[derive(Serialize)]
 struct StorefrontResponse {
     store: StoreInfo,
     is_open: bool,
+    business_hours: Vec<BusinessHourDayDto>,
+    next_open_label: Option<String>,
+    today_hours_label: String,
     sellers: Vec<PublicSellerDto>,
     neighborhoods: Vec<NeighborhoodDto>,
     km_ranges: Vec<PublicKmRangeDto>,
@@ -289,37 +302,133 @@ struct StoreInfo {
     segmento: String,
 }
 
-fn check_is_open(func_dias: Option<&str>, func_hora: Option<&str>) -> bool {
+fn parse_time_range(range: &str) -> Option<(NaiveTime, NaiveTime, String, String)> {
+    let parts: Vec<&str> = range.split('-').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let open_s = parts[0].trim();
+    let close_s = parts[1].trim();
+    let open_t = NaiveTime::parse_from_str(open_s, "%H:%M").ok()?;
+    let close_t = NaiveTime::parse_from_str(close_s, "%H:%M").ok()?;
+    Some((open_t, close_t, open_s.to_string(), close_s.to_string()))
+}
+
+pub fn check_is_open(func_dias: Option<&str>, func_hora: Option<&str>) -> bool {
     let (Some(dias_str), Some(hora_str)) = (func_dias, func_hora) else {
         return true;
     };
+    if dias_str.trim().is_empty() || hora_str.trim().is_empty() {
+        return true;
+    }
     let dias: Vec<&str> = dias_str.split('-').collect();
     let horas: Vec<&str> = hora_str.split('.').collect();
     let now = Local::now();
     // Monday = 0 .. Sunday = 6 (matches PHP date('N') - 1)
     let idx = now.weekday().num_days_from_monday() as usize;
-    if dias.get(idx).copied() != Some("1") {
-        return false;
-    }
-    let Some(range) = horas.get(idx) else {
-        return true;
-    };
-    let parts: Vec<&str> = range.split('-').collect();
-    if parts.len() != 2 {
-        return true;
-    }
-    let Ok(open_t) = NaiveTime::parse_from_str(parts[0].trim(), "%H:%M") else {
-        return true;
-    };
-    let Ok(close_t) = NaiveTime::parse_from_str(parts[1].trim(), "%H:%M") else {
-        return true;
-    };
     let cur = now.time();
-    if open_t <= close_t {
-        cur >= open_t && cur <= close_t
-    } else {
-        cur >= open_t || cur <= close_t
+
+    // 1. Check today's configured schedule
+    if dias.get(idx).copied() == Some("1") {
+        if let Some(range) = horas.get(idx) {
+            if let Some((open_t, close_t, _, _)) = parse_time_range(range) {
+                if open_t <= close_t {
+                    if cur >= open_t && cur <= close_t {
+                        return true;
+                    }
+                } else if cur >= open_t {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else {
+            return true;
+        }
     }
+
+    // 2. Check yesterday's overnight shift tail (e.g. 18:00-02:00)
+    let prev_idx = (idx + 6) % 7;
+    if dias.get(prev_idx).copied() == Some("1") {
+        if let Some(prev_range) = horas.get(prev_idx) {
+            if let Some((prev_open, prev_close, _, _)) = parse_time_range(prev_range) {
+                if prev_open > prev_close && cur <= prev_close {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+pub fn build_business_hours_summary(
+    func_dias: Option<&str>,
+    func_hora: Option<&str>,
+) -> (Vec<BusinessHourDayDto>, Option<String>, String) {
+    const DAY_NAMES: [&str; 7] = [
+        "Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo",
+    ];
+    let now = Local::now();
+    let today_idx = now.weekday().num_days_from_monday() as usize;
+    let cur = now.time();
+
+    let dias: Vec<&str> = func_dias
+        .map(|s| s.split('-').collect())
+        .unwrap_or_else(|| vec!["1"; 7]);
+    let horas: Vec<&str> = func_hora
+        .map(|s| s.split('.').collect())
+        .unwrap_or_else(|| vec!["00:00-23:59"; 7]);
+
+    let mut days = Vec::with_capacity(7);
+    for i in 0..7 {
+        let enabled = dias.get(i).copied() == Some("1");
+        let (open, close) = horas
+            .get(i)
+            .and_then(|r| parse_time_range(r))
+            .map(|(_, _, o, c)| (o, c))
+            .unwrap_or_else(|| ("00:00".to_string(), "23:59".to_string()));
+        days.push(BusinessHourDayDto {
+            day_index: i,
+            day_name: DAY_NAMES[i].to_string(),
+            enabled,
+            open,
+            close,
+            is_today: i == today_idx,
+        });
+    }
+
+    let today_hours_label = if days[today_idx].enabled {
+        format!("{} às {}", days[today_idx].open, days[today_idx].close)
+    } else {
+        "Fechado hoje".to_string()
+    };
+
+    // Find next opening slot
+    let mut next_open_label: Option<String> = None;
+    for offset in 0..7 {
+        let idx = (today_idx + offset) % 7;
+        let d = &days[idx];
+        if !d.enabled {
+            continue;
+        }
+        if offset == 0 {
+            if let Ok(open_t) = NaiveTime::parse_from_str(&d.open, "%H:%M") {
+                if cur < open_t {
+                    next_open_label = Some(format!("Abre hoje às {}", d.open));
+                    break;
+                }
+            }
+        } else if offset == 1 {
+            next_open_label = Some(format!("Abre amanhã às {}", d.open));
+            break;
+        } else {
+            next_open_label = Some(format!("Abre na {} às {}", d.day_name, d.open));
+            break;
+        }
+    }
+
+    (days, next_open_label, today_hours_label)
 }
 
 async fn get_storefront(
@@ -364,6 +473,8 @@ async fn get_storefront(
     }
 
     let is_open = check_is_open(store.func_dias.as_deref(), store.func_hora.as_deref());
+    let (business_hours, next_open_label, today_hours_label) =
+        build_business_hours_summary(store.func_dias.as_deref(), store.func_hora.as_deref());
 
     let neighborhoods = sqlx::query_as::<_, NeighborhoodDto>(
         r#"
@@ -731,6 +842,9 @@ async fn get_storefront(
             segmento: store.segmento.unwrap_or_else(|| "misto".into()),
         },
         is_open,
+        business_hours,
+        next_open_label,
+        today_hours_label,
         sellers,
         neighborhoods,
         km_ranges,
@@ -963,6 +1077,52 @@ async fn place_order(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("Loja não encontrada".into()))?;
+
+    // Enforce business hours on public customer orders (unless scheduling is enabled & used)
+    if !is_mesa && !is_internal_balcao {
+        let func_row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT func_dias, func_hora FROM deliv_funcionamento WHERE func_cliente_id = ? LIMIT 1",
+        )
+        .bind(store_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let (f_dias, f_hora) = func_row.unwrap_or((None, None));
+        let store_open_now = check_is_open(f_dias.as_deref(), f_hora.as_deref());
+        if !store_open_now {
+            let has_schedule = !payload
+                .agendamento_data
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+                && !payload
+                    .agendamento_hora
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty();
+            let sched_allowed: i32 = sqlx::query_scalar(
+                "SELECT CAST(COALESCE(enable_agendamento, 0) AS SIGNED) FROM deliv_dados_entrega WHERE de_cliente_id = ? LIMIT 1",
+            )
+            .bind(store_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+            if !(has_schedule && sched_allowed != 0) {
+                let (_, next_open, _) =
+                    build_business_hours_summary(f_dias.as_deref(), f_hora.as_deref());
+                let msg = match next_open {
+                    Some(lbl) => format!("A loja está fechada no momento. {lbl}."),
+                    None => "A loja está fechada no momento.".to_string(),
+                };
+                return Err(AppError::BadRequest(msg));
+            }
+        }
+    }
 
     // Validação de agendamento de pedido (data + hora futuras)
     let agend_data_clean = payload

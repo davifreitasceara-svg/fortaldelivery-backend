@@ -1091,17 +1091,15 @@ async fn build_bot_reply(
     .flatten();
 
     let (func_dias, func_hora) = func_row.unwrap_or((None, None));
-    let horario_txt = func_hora
-        .as_deref()
-        .and_then(|h| h.split('.').next())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Consulte nosso cardápio")
-        .to_string();
-
-    let is_open = func_dias
-        .as_deref()
-        .map(|d| !d.trim().is_empty())
-        .unwrap_or(true);
+    let is_open =
+        crate::routes::public::check_is_open(func_dias.as_deref(), func_hora.as_deref());
+    let (_, _, today_hours_label) =
+        crate::routes::public::build_business_hours_summary(func_dias.as_deref(), func_hora.as_deref());
+    let horario_txt = if !today_hours_label.is_empty() {
+        today_hours_label
+    } else {
+        "Consulte nosso cardápio".to_string()
+    };
 
     let base_url = if cfg.public_base_url.trim().is_empty() {
         "http://localhost:5173"
