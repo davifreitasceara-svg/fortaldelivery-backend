@@ -1624,6 +1624,10 @@ pub struct StorefrontTheme {
     pub category_all_img: String,
     #[serde(default)]
     pub category_combos_img: String,
+    #[serde(default)]
+    pub category_all_label: String,
+    #[serde(default)]
+    pub category_combos_label: String,
     #[serde(default = "default_button_radius")]
     pub button_radius: String, // "rounded" | "sharp" | "pill"
     #[serde(default)]
@@ -1711,6 +1715,8 @@ impl Default for StorefrontTheme {
             category_style: default_category_style(),
             category_all_img: String::new(),
             category_combos_img: String::new(),
+            category_all_label: String::new(),
+            category_combos_label: String::new(),
             button_radius: default_button_radius(),
             banner_enabled: false,
             banner_text: String::new(),
