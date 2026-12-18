@@ -276,7 +276,7 @@ async fn compute_live_summary(
 
     let mov_totals: Vec<(String, i64)> = sqlx::query_as(
         r#"
-        SELECT tipo, COALESCE(SUM(valor_cents), 0) AS total
+        SELECT tipo, CAST(COALESCE(SUM(valor_cents), 0) AS SIGNED) AS total
         FROM deliv_caixa_movimentacoes
         WHERE cliente_id = ? AND sessao_id = ?
         GROUP BY tipo

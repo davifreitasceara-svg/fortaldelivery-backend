@@ -393,9 +393,10 @@ async fn submit_order_review(
     ensure_engagement_tables(&state.db).await?;
     let rating = p.rating.clamp(1, 5);
 
-    let order: Option<(i32, i32, i32, String)> = sqlx::query_as(
+    let order: Option<(i32, i32, i32, i32, String)> = sqlx::query_as(
         r#"
         SELECT dp.pedido_num, dp.cliente_id, dp.pedido_sequencial,
+               CAST(dp.status AS SIGNED) AS status,
                COALESCE(du.nome, 'Cliente')
         FROM deliv_pedidos dp
         LEFT JOIN deliv_user du ON du.id = dp.user_id
@@ -407,9 +408,15 @@ async fn submit_order_review(
     .fetch_optional(&state.db)
     .await?;
 
-    let Some((pedido_num, cliente_id, pedido_sequencial, customer_name)) = order else {
+    let Some((pedido_num, cliente_id, pedido_sequencial, status, customer_name)) = order else {
         return Err(AppError::NotFound("Pedido não encontrado.".into()));
     };
+
+    if status != 4 && status != 6 {
+        return Err(AppError::BadRequest(
+            "Você só pode avaliar o pedido após a entrega/conclusão.".into(),
+        ));
+    }
 
     let tags_vec: Vec<String> = p
         .tags
