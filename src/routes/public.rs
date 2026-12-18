@@ -72,7 +72,10 @@ struct StoreRow {
     tempo_entrega: Option<String>,
     enable_balcao: Option<i32>,
     enable_entrega: Option<i32>,
+    enable_uber: Option<i32>,
     enable_agendamento: Option<i32>,
+    pedido_minimo_valor_cents: Option<i32>,
+    pedido_minimo_qtd: Option<i32>,
     tipo_frete: Option<String>,
     taxa_fixa: Option<i32>,
     distancia: Option<i32>,
@@ -269,7 +272,10 @@ struct StoreInfo {
     tempo_entrega: String,
     enable_balcao: bool,
     enable_entrega: bool,
+    enable_uber: bool,
     enable_agendamento: bool,
+    pedido_minimo_valor_cents: i32,
+    pedido_minimo_qtd: i32,
     default_fee_cents: i32,
     tipo_frete: String,
     taxa_fixa_cents: i32,
@@ -329,7 +335,10 @@ async fn get_storefront(
         r#"
         SELECT c.id, c.nome, c.sigla, c.whatsapp, c.endereco, c.numero, c.bairro, c.cidade, c.estado, c.logo, c.bkg, c.desc_landpage, c.lat, c.lng, c.ativo,
                de.tempo_balcao, de.tempo_entrega, de.enable_balcao, de.enable_entrega,
+               CAST(COALESCE(de.enable_uber, 0) AS SIGNED) AS enable_uber,
                CAST(COALESCE(de.enable_agendamento, 0) AS SIGNED) AS enable_agendamento,
+               CAST(ROUND(COALESCE(de.pedido_minimo_valor, 0) * 100) AS SIGNED) AS pedido_minimo_valor_cents,
+               CAST(COALESCE(de.pedido_minimo_qtd, 0) AS SIGNED) AS pedido_minimo_qtd,
                de.tipo_frete,
                CAST(COALESCE(de.taxa_fixa, 0) AS SIGNED) AS taxa_fixa,
                CAST(COALESCE(de.distancia, 12) AS SIGNED) AS distancia,
@@ -704,7 +713,10 @@ async fn get_storefront(
             tempo_entrega: store.tempo_entrega.unwrap_or_else(|| "35-50 min".into()),
             enable_balcao: store.enable_balcao.unwrap_or(1) == 1,
             enable_entrega: store.enable_entrega.unwrap_or(1) == 1,
+            enable_uber: store.enable_uber.unwrap_or(0) != 0,
             enable_agendamento: store.enable_agendamento.unwrap_or(0) != 0,
+            pedido_minimo_valor_cents: store.pedido_minimo_valor_cents.unwrap_or(0).max(0),
+            pedido_minimo_qtd: store.pedido_minimo_qtd.unwrap_or(0).max(0),
             default_fee_cents: store.valor_distancia.unwrap_or(600),
             tipo_frete: store.tipo_frete.unwrap_or_else(|| "bairro".into()),
             taxa_fixa_cents: store.taxa_fixa.unwrap_or(0),
@@ -1407,6 +1419,34 @@ async fn place_order(
     } else {
         0
     };
+
+    // Requisitos mínimos de pedido (valor mínimo R$ e quantidade mínima de itens)
+    if !is_mesa {
+        let min_cfg: Option<(i32, i32)> = sqlx::query_as(
+            "SELECT CAST(ROUND(COALESCE(pedido_minimo_valor, 0) * 100) AS SIGNED), CAST(COALESCE(pedido_minimo_qtd, 0) AS SIGNED) FROM deliv_dados_empresa WHERE de_cliente_id = ? LIMIT 1",
+        )
+        .bind(store_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or(None);
+
+        if let Some((min_val_cents, min_qtd)) = min_cfg {
+            if min_val_cents > 0 && subtotal_cents < min_val_cents {
+                let reais = (min_val_cents as f64) / 100.0;
+                return Err(AppError::BadRequest(format!(
+                    "O valor mínimo de pedido desta loja é R$ {:.2}.",
+                    reais
+                )));
+            }
+            let total_qtd: i32 = payload.items.iter().map(|i| i.qtd.max(1)).sum();
+            if min_qtd > 0 && total_qtd < min_qtd {
+                return Err(AppError::BadRequest(format!(
+                    "A quantidade mínima de pedido desta loja é de {} item(ns).",
+                    min_qtd
+                )));
+            }
+        }
+    }
 
     // Fidelidade: verificar se o cliente solicitou resgate de pontos por desconto
     let mut loyalty_points_redeemed: i32 = 0;
