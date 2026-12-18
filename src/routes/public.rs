@@ -1423,7 +1423,7 @@ async fn place_order(
     // Requisitos mínimos de pedido (valor mínimo R$ e quantidade mínima de itens)
     if !is_mesa {
         let min_cfg: Option<(i32, i32)> = sqlx::query_as(
-            "SELECT CAST(ROUND(COALESCE(pedido_minimo_valor, 0) * 100) AS SIGNED), CAST(COALESCE(pedido_minimo_qtd, 0) AS SIGNED) FROM deliv_dado_empresa WHERE de_cliente_id = ? LIMIT 1",
+            "SELECT CAST(ROUND(COALESCE(pedido_minimo_valor, 0) * 100) AS SIGNED), CAST(COALESCE(pedido_minimo_qtd, 0) AS SIGNED) FROM deliv_dados_entrega WHERE de_cliente_id = ? LIMIT 1",
         )
         .bind(store_id)
         .fetch_optional(&state.db)
