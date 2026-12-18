@@ -56,6 +56,8 @@ pub struct AccessPermissions {
     pub manage_settings: bool,
     #[serde(default)]
     pub manage_access: bool,
+    #[serde(default)]
+    pub manage_cash_register: bool,
 }
 
 fn default_true() -> bool {
@@ -78,6 +80,7 @@ impl AccessPermissions {
             manage_company: true,
             manage_settings: true,
             manage_access: true,
+            manage_cash_register: true,
         }
     }
 
@@ -96,6 +99,26 @@ impl AccessPermissions {
             manage_company: true,
             manage_settings: false,
             manage_access: false,
+            manage_cash_register: true,
+        }
+    }
+
+    pub fn finance_default() -> Self {
+        Self {
+            view_dashboard: true,
+            manage_orders: false,
+            cancel_orders: false,
+            manage_tables: false,
+            manage_logistics: false,
+            view_menu: true,
+            edit_products: false,
+            edit_prices: false,
+            manage_coupons: false,
+            view_reports: true,
+            manage_company: false,
+            manage_settings: false,
+            manage_access: false,
+            manage_cash_register: true,
         }
     }
 
@@ -114,6 +137,7 @@ impl AccessPermissions {
             manage_company: false,
             manage_settings: false,
             manage_access: false,
+            manage_cash_register: false,
         }
     }
 
@@ -132,6 +156,7 @@ impl AccessPermissions {
             manage_company: false,
             manage_settings: false,
             manage_access: false,
+            manage_cash_register: false,
         }
     }
 }
@@ -214,23 +239,47 @@ pub async fn ensure_default_profiles(db: &sqlx::MySqlPool, cliente_id: i32) {
     .unwrap_or(0);
 
     if count > 0 {
+        // Garante que lojas existentes também recebam o perfil Financeiro padrão se ainda não tiverem
+        let has_fin: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliv_access_profiles WHERE cliente_id = ? AND LOWER(nome) = 'financeiro'",
+        )
+        .bind(cliente_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(1);
+        if has_fin == 0 {
+            let json_str = serde_json::to_string(&AccessPermissions::finance_default())
+                .unwrap_or_else(|_| "{}".into());
+            let _ = sqlx::query(
+                "INSERT INTO deliv_access_profiles (cliente_id, nome, descricao, is_system, permissions_json) VALUES (?, 'Financeiro', 'Abre e fecha o caixa diário, acompanha relatórios e faturamento.', 1, ?)",
+            )
+            .bind(cliente_id)
+            .bind(json_str)
+            .execute(db)
+            .await;
+        }
         return;
     }
 
     let defaults = [
         (
             "Administrador",
-            "Acesso total ao sistema, preços, descontos, configurações e logs.",
+            "Acesso total ao sistema, caixa, preços, descontos, configurações e logs.",
             AccessPermissions::admin_all(),
         ),
         (
             "Gerente",
-            "Gerencia operação, cardápio, preços, cupons e relatórios (sem mexer em configurações/acessos).",
+            "Gerencia operação, caixa diário, cardápio, preços, cupons e relatórios.",
             AccessPermissions::manager_default(),
         ),
         (
+            "Financeiro",
+            "Abre e fecha o caixa diário, acompanha relatórios e faturamento.",
+            AccessPermissions::finance_default(),
+        ),
+        (
             "Vendedor / Atendente",
-            "Atende pedidos e mesas. Não pode alterar preços, dar descontos ou mexer em configurações.",
+            "Atende pedidos e mesas. Não pode abrir/fechar caixa, alterar preços ou configurações.",
             AccessPermissions::seller_default(),
         ),
         (

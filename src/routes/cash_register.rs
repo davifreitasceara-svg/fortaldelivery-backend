@@ -11,6 +11,7 @@ use sqlx::{FromRow, MySqlPool};
 use crate::{
     auth::Claims,
     error::{ApiResult, AppError},
+    routes::access::get_user_access_context,
     state::AppState,
 };
 
@@ -304,11 +305,97 @@ async fn compute_live_summary(
     Ok(summary)
 }
 
+async fn check_can_manage_cash(db: &MySqlPool, claims: &Claims) -> bool {
+    let (_profile_name, perms) = get_user_access_context(db, claims.sub, &claims.role).await;
+    perms.manage_cash_register
+}
+
+/// Fecha automaticamente qualquer caixa que ficou aberto de dias anteriores (virada de dia)
+async fn auto_close_previous_day_sessions(db: &MySqlPool, cliente_id: i32) {
+    let stale_rows = sqlx::query_as::<_, CashSessionRow>(
+        r#"
+        SELECT id, opened_by, closed_by, status,
+               opening_balance_cents, expected_cash_cents, counted_cash_cents, difference_cents,
+               sales_total_cents, sales_count, sales_cash_cents, sales_pix_cents,
+               sales_credit_cents, sales_debit_cents, sales_other_cents,
+               total_suprimentos_cents, total_sangrias_cents,
+               delivery_fee_cents, discount_cents, canceled_count, canceled_cents,
+               opening_notes, closing_notes, opened_at, closed_at
+        FROM deliv_caixa_sessoes
+        WHERE cliente_id = ? AND status = 'open' AND DATE(opened_at) < CURDATE()
+        "#,
+    )
+    .bind(cliente_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+
+    for sess in stale_rows {
+        if let Ok(summary) = compute_live_summary(
+            db,
+            cliente_id,
+            sess.id,
+            sess.opening_balance_cents,
+            sess.opened_at,
+        )
+        .await
+        {
+            let _ = sqlx::query(
+                r#"
+                UPDATE deliv_caixa_sessoes
+                SET status = 'closed',
+                    closed_by = 'Fechamento Automático (Virada do Dia)',
+                    closed_at = NOW(),
+                    expected_cash_cents = ?,
+                    counted_cash_cents = ?,
+                    difference_cents = 0,
+                    sales_total_cents = ?,
+                    sales_count = ?,
+                    sales_cash_cents = ?,
+                    sales_pix_cents = ?,
+                    sales_credit_cents = ?,
+                    sales_debit_cents = ?,
+                    sales_other_cents = ?,
+                    total_suprimentos_cents = ?,
+                    total_sangrias_cents = ?,
+                    delivery_fee_cents = ?,
+                    discount_cents = ?,
+                    canceled_count = ?,
+                    canceled_cents = ?,
+                    closing_notes = 'Encerrado automaticamente na virada do dia.'
+                WHERE id = ? AND cliente_id = ?
+                "#,
+            )
+            .bind(summary.expected_cash_cents)
+            .bind(summary.expected_cash_cents)
+            .bind(summary.sales_total_cents)
+            .bind(summary.sales_count)
+            .bind(summary.sales_cash_cents)
+            .bind(summary.sales_pix_cents)
+            .bind(summary.sales_credit_cents)
+            .bind(summary.sales_debit_cents)
+            .bind(summary.sales_other_cents)
+            .bind(summary.total_suprimentos_cents)
+            .bind(summary.total_sangrias_cents)
+            .bind(summary.delivery_fee_cents)
+            .bind(summary.discount_cents)
+            .bind(summary.canceled_count)
+            .bind(summary.canceled_cents)
+            .bind(sess.id)
+            .bind(cliente_id)
+            .execute(db)
+            .await;
+        }
+    }
+}
+
 async fn get_current_cash_register(
     State(state): State<AppState>,
     claims: Claims,
 ) -> ApiResult<Json<Value>> {
     ensure_cash_register_tables(&state.db).await;
+    auto_close_previous_day_sessions(&state.db, claims.cliente_id).await;
+    let user_can_manage = check_can_manage_cash(&state.db, &claims).await;
 
     let open_row = sqlx::query_as::<_, CashSessionRow>(
         r#"
@@ -320,7 +407,7 @@ async fn get_current_cash_register(
                delivery_fee_cents, discount_cents, canceled_count, canceled_cents,
                opening_notes, closing_notes, opened_at, closed_at
         FROM deliv_caixa_sessoes
-        WHERE cliente_id = ? AND status = 'open'
+        WHERE cliente_id = ? AND status = 'open' AND DATE(opened_at) = CURDATE()
         ORDER BY id DESC
         LIMIT 1
         "#,
@@ -328,6 +415,33 @@ async fn get_current_cash_register(
     .bind(claims.cliente_id)
     .fetch_optional(&state.db)
     .await?;
+
+    let closed_today_row = if open_row.is_none() {
+        sqlx::query_as::<_, CashSessionRow>(
+            r#"
+            SELECT id, opened_by, closed_by, status,
+                   opening_balance_cents, expected_cash_cents, counted_cash_cents, difference_cents,
+                   sales_total_cents, sales_count, sales_cash_cents, sales_pix_cents,
+                   sales_credit_cents, sales_debit_cents, sales_other_cents,
+                   total_suprimentos_cents, total_sangrias_cents,
+                   delivery_fee_cents, discount_cents, canceled_count, canceled_cents,
+                   opening_notes, closing_notes, opened_at, closed_at
+            FROM deliv_caixa_sessoes
+            WHERE cliente_id = ? AND status = 'closed' AND DATE(opened_at) = CURDATE()
+            ORDER BY id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(claims.cliente_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or(None)
+    } else {
+        None
+    };
+
+    let can_open_today = open_row.is_none() && closed_today_row.is_none();
+    let closed_today_session = closed_today_row.map(CashSessionDto::from);
 
     let (open_session, live_summary, movements) = if let Some(sess) = open_row {
         let summary = compute_live_summary(
@@ -394,6 +508,9 @@ async fn get_current_cash_register(
 
     Ok(Json(json!({
         "open_session": open_session,
+        "closed_today_session": closed_today_session,
+        "can_open_today": can_open_today,
+        "user_can_manage": user_can_manage,
         "live_summary": live_summary,
         "movements": movements,
         "history": history,
@@ -412,17 +529,39 @@ async fn open_cash_register(
     Json(p): Json<OpenCashPayload>,
 ) -> ApiResult<Json<Value>> {
     ensure_cash_register_tables(&state.db).await;
+    auto_close_previous_day_sessions(&state.db, claims.cliente_id).await;
 
-    let existing: Option<i32> = sqlx::query_scalar(
-        "SELECT id FROM deliv_caixa_sessoes WHERE cliente_id = ? AND status = 'open' LIMIT 1",
+    if !check_can_manage_cash(&state.db, &claims).await {
+        return Err(AppError::Forbidden(
+            "Apenas perfis autorizados (Administrador, Gerente ou Financeiro) podem abrir o caixa."
+                .into(),
+        ));
+    }
+
+    let existing_open: Option<i32> = sqlx::query_scalar(
+        "SELECT id FROM deliv_caixa_sessoes WHERE cliente_id = ? AND status = 'open' AND DATE(opened_at) = CURDATE() LIMIT 1",
     )
     .bind(claims.cliente_id)
     .fetch_optional(&state.db)
     .await?;
 
-    if existing.is_some() {
+    if existing_open.is_some() {
         return Err(AppError::BadRequest(
-            "Já existe um caixa aberto para esta loja. Feche o turno atual antes de abrir outro."
+            "O caixa de hoje já está aberto."
+                .into(),
+        ));
+    }
+
+    let already_closed_today: Option<i32> = sqlx::query_scalar(
+        "SELECT id FROM deliv_caixa_sessoes WHERE cliente_id = ? AND status = 'closed' AND DATE(opened_at) = CURDATE() LIMIT 1",
+    )
+    .bind(claims.cliente_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if already_closed_today.is_some() {
+        return Err(AppError::BadRequest(
+            "O caixa de hoje já foi encerrado. Só é permitido abrir um novo caixa no início do próximo dia."
                 .into(),
         ));
     }
@@ -464,6 +603,13 @@ async fn add_cash_movement(
     Json(p): Json<CashMovementPayload>,
 ) -> ApiResult<Json<Value>> {
     ensure_cash_register_tables(&state.db).await;
+
+    if !check_can_manage_cash(&state.db, &claims).await {
+        return Err(AppError::Forbidden(
+            "Apenas perfis autorizados (Administrador, Gerente ou Financeiro) podem registrar sangrias ou suprimentos."
+                .into(),
+        ));
+    }
 
     let tipo = p.tipo.trim().to_lowercase();
     if tipo != "suprimento" && tipo != "sangria" {
@@ -522,6 +668,13 @@ async fn close_cash_register(
     Json(p): Json<CloseCashPayload>,
 ) -> ApiResult<Json<Value>> {
     ensure_cash_register_tables(&state.db).await;
+
+    if !check_can_manage_cash(&state.db, &claims).await {
+        return Err(AppError::Forbidden(
+            "Apenas perfis autorizados (Administrador, Gerente ou Financeiro) podem fechar o caixa."
+                .into(),
+        ));
+    }
 
     let open_sess = sqlx::query_as::<_, CashSessionRow>(
         r#"
