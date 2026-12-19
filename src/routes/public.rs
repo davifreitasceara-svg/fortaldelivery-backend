@@ -949,6 +949,7 @@ struct PlaceOrderRequest {
     customer_lat: Option<String>,
     customer_lng: Option<String>,
     use_loyalty_points: Option<bool>,
+    customer_session_token: Option<String>,
     retirada_nome: Option<String>,
     retirada_telefone: Option<String>,
     agendamento_data: Option<String>,
@@ -1635,10 +1636,20 @@ async fn place_order(
         }
     }
 
-    // Fidelidade: verificar se o cliente solicitou resgate de pontos por desconto
+    // Fidelidade: somente clientes logados podem resgatar e acumular no Cartão Fidelidade
+    let is_loyalty_logged_in = payload
+        .customer_session_token
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
     let mut loyalty_points_redeemed: i32 = 0;
     let mut loyalty_discount_cents: i32 = 0;
-    if payload.use_loyalty_points.unwrap_or(false) && !phone.is_empty() && phone != "00000000000" {
+    if is_loyalty_logged_in
+        && payload.use_loyalty_points.unwrap_or(false)
+        && !phone.is_empty()
+        && phone != "00000000000"
+    {
         let lcfg = crate::routes::reports_settings::get_loyalty_config_for_client(&state.db, store_id).await;
         if lcfg.ativo && lcfg.pontos_min_resgate > 0 && lcfg.valor_desconto_cents > 0 {
             if let Some(u_row) = find_customer_by_digits(&state.db, store_id, &phone).await? {
@@ -2139,7 +2150,7 @@ async fn place_order(
         });
     }
 
-    let loyalty_points_earned = if !phone.is_empty() && phone != "00000000000" {
+    let loyalty_points_earned = if is_loyalty_logged_in && !phone.is_empty() && phone != "00000000000" {
         let (earned, _) = crate::routes::reports_settings::apply_loyalty_for_order(
             &state.db,
             store_id,
