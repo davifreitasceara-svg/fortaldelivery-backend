@@ -1751,6 +1751,11 @@ pub async fn ensure_loyalty_tables(db: &sqlx::MySqlPool) {
     let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS pedido_minimo_cents INT NOT NULL DEFAULT 0").execute(db).await;
     let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS bonus_cadastro INT NOT NULL DEFAULT 0").execute(db).await;
     let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS resgate_automatico TINYINT(1) NOT NULL DEFAULT 1").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS cartao_titulo VARCHAR(80) NOT NULL DEFAULT 'Cartão Fidelidade'").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS cartao_subtitulo VARCHAR(140) NOT NULL DEFAULT ''").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS cartao_cor_fundo VARCHAR(20) NOT NULL DEFAULT '#0f172a'").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS cartao_cor_destaque VARCHAR(20) NOT NULL DEFAULT '#f59e0b'").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS cartao_icone VARCHAR(16) NOT NULL DEFAULT '★'").execute(db).await;
 
     let _ = sqlx::query(
         r#"
@@ -1803,6 +1808,16 @@ pub struct LoyaltyConfigDto {
     pub bonus_cadastro: i32,
     #[serde(default = "default_loyalty_auto")]
     pub resgate_automatico: bool,
+    #[serde(default = "default_card_titulo")]
+    pub cartao_titulo: String,
+    #[serde(default)]
+    pub cartao_subtitulo: String,
+    #[serde(default = "default_card_bg")]
+    pub cartao_cor_fundo: String,
+    #[serde(default = "default_card_accent")]
+    pub cartao_cor_destaque: String,
+    #[serde(default = "default_card_icon")]
+    pub cartao_icone: String,
 }
 
 fn default_loyalty_modo() -> String {
@@ -1811,6 +1826,22 @@ fn default_loyalty_modo() -> String {
 
 fn default_loyalty_auto() -> bool {
     true
+}
+
+fn default_card_titulo() -> String {
+    "Cartão Fidelidade".to_string()
+}
+
+fn default_card_bg() -> String {
+    "#0f172a".to_string()
+}
+
+fn default_card_accent() -> String {
+    "#f59e0b".to_string()
+}
+
+fn default_card_icon() -> String {
+    "★".to_string()
 }
 
 impl Default for LoyaltyConfigDto {
@@ -1826,8 +1857,32 @@ impl Default for LoyaltyConfigDto {
             pedido_minimo_cents: 2000,
             bonus_cadastro: 1,
             resgate_automatico: true,
+            cartao_titulo: default_card_titulo(),
+            cartao_subtitulo: String::new(),
+            cartao_cor_fundo: default_card_bg(),
+            cartao_cor_destaque: default_card_accent(),
+            cartao_icone: default_card_icon(),
         }
     }
+}
+
+#[derive(FromRow)]
+struct LoyaltyConfigRow {
+    ativo: i32,
+    modo: String,
+    pontos_por_real: f64,
+    pontos_min_resgate: i32,
+    valor_desconto_cents: i32,
+    max_desconto_percent: i32,
+    validade_dias: i32,
+    pedido_minimo_cents: i32,
+    bonus_cadastro: i32,
+    resgate_automatico: i32,
+    cartao_titulo: String,
+    cartao_subtitulo: String,
+    cartao_cor_fundo: String,
+    cartao_cor_destaque: String,
+    cartao_icone: String,
 }
 
 pub async fn get_loyalty_config_for_client(
@@ -1835,8 +1890,28 @@ pub async fn get_loyalty_config_for_client(
     cliente_id: i32,
 ) -> LoyaltyConfigDto {
     ensure_loyalty_tables(db).await;
-    let row: Option<(i32, String, f64, i32, i32, i32, i32, i32, i32, i32)> = sqlx::query_as(
-        "SELECT CAST(ativo AS SIGNED), COALESCE(NULLIF(modo, ''), 'pontos'), CAST(pontos_por_real AS DOUBLE), pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias, CAST(COALESCE(pedido_minimo_cents, 0) AS SIGNED), CAST(COALESCE(bonus_cadastro, 0) AS SIGNED), CAST(COALESCE(resgate_automatico, 1) AS SIGNED) FROM deliv_fidelidade_config WHERE cliente_id = ? LIMIT 1",
+    let row: Option<LoyaltyConfigRow> = sqlx::query_as(
+        r#"
+        SELECT
+            CAST(ativo AS SIGNED) AS ativo,
+            COALESCE(NULLIF(modo, ''), 'pontos') AS modo,
+            CAST(pontos_por_real AS DOUBLE) AS pontos_por_real,
+            pontos_min_resgate,
+            valor_desconto_cents,
+            max_desconto_percent,
+            validade_dias,
+            CAST(COALESCE(pedido_minimo_cents, 0) AS SIGNED) AS pedido_minimo_cents,
+            CAST(COALESCE(bonus_cadastro, 0) AS SIGNED) AS bonus_cadastro,
+            CAST(COALESCE(resgate_automatico, 1) AS SIGNED) AS resgate_automatico,
+            COALESCE(NULLIF(cartao_titulo, ''), 'Cartão Fidelidade') AS cartao_titulo,
+            COALESCE(cartao_subtitulo, '') AS cartao_subtitulo,
+            COALESCE(NULLIF(cartao_cor_fundo, ''), '#0f172a') AS cartao_cor_fundo,
+            COALESCE(NULLIF(cartao_cor_destaque, ''), '#f59e0b') AS cartao_cor_destaque,
+            COALESCE(NULLIF(cartao_icone, ''), '★') AS cartao_icone
+        FROM deliv_fidelidade_config
+        WHERE cliente_id = ?
+        LIMIT 1
+        "#,
     )
     .bind(cliente_id)
     .fetch_optional(db)
@@ -1844,17 +1919,22 @@ pub async fn get_loyalty_config_for_client(
     .unwrap_or(None);
 
     match row {
-        Some((ativo, modo, ppr, min_r, desc, max_p, val_d, pmin, bonus, auto_r)) => LoyaltyConfigDto {
-            ativo: ativo == 1,
-            modo: if modo == "carimbos" { "carimbos".into() } else { "pontos".into() },
-            pontos_por_real: ppr.max(0.0),
-            pontos_min_resgate: min_r.max(1),
-            valor_desconto_cents: desc.max(0),
-            max_desconto_percent: max_p.clamp(1, 100),
-            validade_dias: val_d.max(0),
-            pedido_minimo_cents: pmin.max(0),
-            bonus_cadastro: bonus.max(0),
-            resgate_automatico: auto_r != 0,
+        Some(r) => LoyaltyConfigDto {
+            ativo: r.ativo == 1,
+            modo: if r.modo == "carimbos" { "carimbos".into() } else { "pontos".into() },
+            pontos_por_real: r.pontos_por_real.max(0.0),
+            pontos_min_resgate: r.pontos_min_resgate.max(1),
+            valor_desconto_cents: r.valor_desconto_cents.max(0),
+            max_desconto_percent: r.max_desconto_percent.clamp(1, 100),
+            validade_dias: r.validade_dias.max(0),
+            pedido_minimo_cents: r.pedido_minimo_cents.max(0),
+            bonus_cadastro: r.bonus_cadastro.max(0),
+            resgate_automatico: r.resgate_automatico != 0,
+            cartao_titulo: r.cartao_titulo,
+            cartao_subtitulo: r.cartao_subtitulo,
+            cartao_cor_fundo: r.cartao_cor_fundo,
+            cartao_cor_destaque: r.cartao_cor_destaque,
+            cartao_icone: r.cartao_icone,
         },
         None => LoyaltyConfigDto::default(),
     }
@@ -2070,11 +2150,28 @@ async fn save_loyalty_config(
 ) -> ApiResult<Json<serde_json::Value>> {
     ensure_loyalty_tables(&state.db).await;
     let modo_clean = if p.modo == "carimbos" { "carimbos" } else { "pontos" };
+    let titulo_clean = {
+        let t = p.cartao_titulo.trim();
+        if t.is_empty() { "Cartão Fidelidade".to_string() } else { t.chars().take(80).collect() }
+    };
+    let subtitulo_clean: String = p.cartao_subtitulo.trim().chars().take(140).collect();
+    let cor_fundo_clean = {
+        let c = p.cartao_cor_fundo.trim();
+        if c.starts_with('#') && (c.len() == 4 || c.len() == 7) { c.to_string() } else { "#0f172a".to_string() }
+    };
+    let cor_destaque_clean = {
+        let c = p.cartao_cor_destaque.trim();
+        if c.starts_with('#') && (c.len() == 4 || c.len() == 7) { c.to_string() } else { "#f59e0b".to_string() }
+    };
+    let icone_clean = {
+        let ic = p.cartao_icone.trim();
+        if ic.is_empty() { "★".to_string() } else { ic.chars().take(4).collect() }
+    };
     sqlx::query(
         r#"
         INSERT INTO deliv_fidelidade_config
-            (cliente_id, ativo, modo, pontos_por_real, pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias, pedido_minimo_cents, bonus_cadastro, resgate_automatico)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (cliente_id, ativo, modo, pontos_por_real, pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias, pedido_minimo_cents, bonus_cadastro, resgate_automatico, cartao_titulo, cartao_subtitulo, cartao_cor_fundo, cartao_cor_destaque, cartao_icone)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             ativo = VALUES(ativo),
             modo = VALUES(modo),
@@ -2085,7 +2182,12 @@ async fn save_loyalty_config(
             validade_dias = VALUES(validade_dias),
             pedido_minimo_cents = VALUES(pedido_minimo_cents),
             bonus_cadastro = VALUES(bonus_cadastro),
-            resgate_automatico = VALUES(resgate_automatico)
+            resgate_automatico = VALUES(resgate_automatico),
+            cartao_titulo = VALUES(cartao_titulo),
+            cartao_subtitulo = VALUES(cartao_subtitulo),
+            cartao_cor_fundo = VALUES(cartao_cor_fundo),
+            cartao_cor_destaque = VALUES(cartao_cor_destaque),
+            cartao_icone = VALUES(cartao_icone)
         "#,
     )
     .bind(claims.cliente_id)
@@ -2099,6 +2201,11 @@ async fn save_loyalty_config(
     .bind(p.pedido_minimo_cents.max(0))
     .bind(p.bonus_cadastro.max(0))
     .bind(if p.resgate_automatico { 1 } else { 0 })
+    .bind(titulo_clean)
+    .bind(subtitulo_clean)
+    .bind(cor_fundo_clean)
+    .bind(cor_destaque_clean)
+    .bind(icone_clean)
     .execute(&state.db)
     .await?;
 
