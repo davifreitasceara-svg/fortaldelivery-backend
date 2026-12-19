@@ -923,22 +923,120 @@ async fn mark_payment_approved(db: &MySqlPool, rastreio: &str) {
     }
 }
 
-async fn check_online_payment_status(
-    State(state): State<AppState>,
-    Path(rastreio): Path<String>,
-) -> ApiResult<Json<OnlinePaymentDto>> {
-    let Some(mut pay) = load_online_payment_by_rastreio(&state.db, &rastreio).await else {
-        return Err(AppError::NotFound("Cobrança online não encontrada".into()));
-    };
+pub async fn sync_single_payment_status(
+    db: &MySqlPool,
+    rastreio: &str,
+) -> Option<OnlinePaymentDto> {
+    let mut pay = load_online_payment_by_rastreio(db, rastreio).await?;
     if pay.status == "approved" || pay.status == "expired" {
-        return Ok(Json(pay));
+        return Some(pay);
     }
 
-    // Verifica limite de tempo de pagamento (Totem: 3 min | Cardápio Online: 10 min)
+    let cliente_id: Option<i32> = sqlx::query_scalar(
+        "SELECT cliente_id FROM deliv_online_payments WHERE rastreio = ? LIMIT 1",
+    )
+    .bind(rastreio.trim())
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(cid) = cliente_id {
+        if let Ok(Some(cfg)) = load_gateway_config(db, cid).await {
+            let http = build_http();
+            if pay.provider == "mercadopago" && !cfg.mp_access_token.trim().is_empty() {
+                let url = if pay.method == "pix" && !pay.external_id.is_empty() {
+                    format!("https://api.mercadopago.com/v1/payments/{}", pay.external_id)
+                } else {
+                    format!(
+                        "https://api.mercadopago.com/v1/payments/search?external_reference={}",
+                        rastreio.trim()
+                    )
+                };
+                if let Ok(resp) = http
+                    .get(&url)
+                    .bearer_auth(cfg.mp_access_token.trim())
+                    .send()
+                    .await
+                {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        let st_str = v
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .or_else(|| {
+                                v.pointer("/results/0/status").and_then(|s| s.as_str())
+                            })
+                            .unwrap_or("pending");
+                        if st_str == "approved" {
+                            mark_payment_approved(db, rastreio.trim()).await;
+                            pay.status = "approved".to_string();
+                            return Some(pay);
+                        } else if st_str == "rejected" || st_str == "cancelled" {
+                            let _ = sqlx::query(
+                                "UPDATE deliv_online_payments SET status = ? WHERE rastreio = ?",
+                            )
+                            .bind(st_str)
+                            .bind(rastreio.trim())
+                            .execute(db)
+                            .await;
+                            let _ = sqlx::query(
+                                "UPDATE deliv_pedidos SET status = 5 WHERE rastreio = ? AND status = 7",
+                            )
+                            .bind(rastreio.trim())
+                            .execute(db)
+                            .await;
+                            pay.status = st_str.to_string();
+                            return Some(pay);
+                        }
+                    }
+                }
+            } else if pay.provider == "pagseguro"
+                && !cfg.ps_token.trim().is_empty()
+                && !pay.external_id.is_empty()
+            {
+                let base = if cfg.sandbox_mode == 1 {
+                    "https://sandbox.api.pagseguro.com"
+                } else {
+                    "https://api.pagseguro.com"
+                };
+                let endpoint = if pay.method == "pix" {
+                    format!("{base}/orders/{}", pay.external_id)
+                } else {
+                    format!("{base}/checkouts/{}", pay.external_id)
+                };
+                if let Ok(resp) = http
+                    .get(&endpoint)
+                    .bearer_auth(cfg.ps_token.trim())
+                    .send()
+                    .await
+                {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        let charge_paid = v
+                            .get("charges")
+                            .and_then(|c| c.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|ch| {
+                                    ch.get("status").and_then(|s| s.as_str()) == Some("PAID")
+                                })
+                            })
+                            .unwrap_or(false);
+                        let top_paid = v.get("status").and_then(|s| s.as_str()) == Some("PAID");
+                        if charge_paid || top_paid {
+                            mark_payment_approved(db, rastreio.trim()).await;
+                            pay.status = "approved".to_string();
+                            return Some(pay);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Só expira se ainda estiver pendente após consultar o gateway (Totem: 3 min | Cardápio Online: 10 min)
     let age_and_totem: Option<(i64, i32)> = sqlx::query_as(
         r#"
-        SELECT TIMESTAMPDIFF(SECOND, op.created_at, NOW()) AS elapsed_secs,
-               CASE WHEN p.dados_entrega LIKE '%Totem%' THEN 1 ELSE 0 END AS is_totem
+        SELECT TIMESTAMPDIFF(SECOND, op.created_at, UTC_TIMESTAMP()) AS elapsed_secs,
+               CASE WHEN p.dados_entrega LIKE '%Totem%' OR p.dados_entrega LIKE '%"origem":"totem"%' THEN 1 ELSE 0 END AS is_totem
         FROM deliv_online_payments AS op
         LEFT JOIN deliv_pedidos AS p ON p.rastreio = op.rastreio
         WHERE op.rastreio = ?
@@ -946,7 +1044,7 @@ async fn check_online_payment_status(
         "#,
     )
     .bind(rastreio.trim())
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
     .ok()
     .flatten();
@@ -958,108 +1056,54 @@ async fn check_online_payment_status(
                 "UPDATE deliv_online_payments SET status = 'expired' WHERE rastreio = ? AND status != 'approved'",
             )
             .bind(rastreio.trim())
-            .execute(&state.db)
+            .execute(db)
             .await;
             let _ = sqlx::query(
                 "UPDATE deliv_pedidos SET status = 5 WHERE rastreio = ? AND status = 7",
             )
             .bind(rastreio.trim())
-            .execute(&state.db)
+            .execute(db)
             .await;
             pay.status = "expired".to_string();
-            return Ok(Json(pay));
         }
     }
 
-    let cliente_id: Option<i32> = sqlx::query_scalar(
-        "SELECT cliente_id FROM deliv_online_payments WHERE rastreio = ? LIMIT 1",
-    )
-    .bind(rastreio.trim())
-    .fetch_optional(&state.db)
-    .await?
-    .flatten();
+    Some(pay)
+}
 
-    let Some(cid) = cliente_id else {
-        return Ok(Json(pay));
-    };
-    let Some(cfg) = load_gateway_config(&state.db, cid).await? else {
-        return Ok(Json(pay));
-    };
-
-    let http = build_http();
-    if pay.provider == "mercadopago" && !cfg.mp_access_token.trim().is_empty() {
-        let url = if pay.method == "pix" && !pay.external_id.is_empty() {
-            format!("https://api.mercadopago.com/v1/payments/{}", pay.external_id)
-        } else {
-            format!(
-                "https://api.mercadopago.com/v1/payments/search?external_reference={}",
-                rastreio.trim()
+pub fn spawn_payment_reconciler(db: MySqlPool) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            let pending: Vec<String> = sqlx::query_scalar(
+                r#"
+                SELECT rastreio
+                FROM deliv_online_payments
+                WHERE status = 'pending'
+                  AND created_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)
+                ORDER BY id DESC
+                LIMIT 20
+                "#,
             )
-        };
-        if let Ok(resp) = http
-            .get(&url)
-            .bearer_auth(cfg.mp_access_token.trim())
-            .send()
+            .fetch_all(&db)
             .await
-        {
-            if let Ok(v) = resp.json::<Value>().await {
-                let st_str = v
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .or_else(|| {
-                        v.pointer("/results/0/status").and_then(|s| s.as_str())
-                    })
-                    .unwrap_or("pending");
-                if st_str == "approved" {
-                    mark_payment_approved(&state.db, rastreio.trim()).await;
-                    pay.status = "approved".to_string();
-                } else if st_str == "rejected" || st_str == "cancelled" {
-                    let _ = sqlx::query(
-                        "UPDATE deliv_online_payments SET status = ? WHERE rastreio = ?",
-                    )
-                    .bind(st_str)
-                    .bind(rastreio.trim())
-                    .execute(&state.db)
-                    .await;
-                    pay.status = st_str.to_string();
-                }
-            }
-        }
-    } else if pay.provider == "pagseguro" && !cfg.ps_token.trim().is_empty() && !pay.external_id.is_empty() {
-        let base = if cfg.sandbox_mode == 1 {
-            "https://sandbox.api.pagseguro.com"
-        } else {
-            "https://api.pagseguro.com"
-        };
-        let endpoint = if pay.method == "pix" {
-            format!("{base}/orders/{}", pay.external_id)
-        } else {
-            format!("{base}/checkouts/{}", pay.external_id)
-        };
-        if let Ok(resp) = http
-            .get(&endpoint)
-            .bearer_auth(cfg.ps_token.trim())
-            .send()
-            .await
-        {
-            if let Ok(v) = resp.json::<Value>().await {
-                let charge_paid = v
-                    .get("charges")
-                    .and_then(|c| c.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .any(|ch| ch.get("status").and_then(|s| s.as_str()) == Some("PAID"))
-                    })
-                    .unwrap_or(false);
-                let top_paid = v.get("status").and_then(|s| s.as_str()) == Some("PAID");
-                if charge_paid || top_paid {
-                    mark_payment_approved(&state.db, rastreio.trim()).await;
-                    pay.status = "approved".to_string();
-                }
-            }
-        }
-    }
+            .unwrap_or_default();
 
+            for r in pending {
+                let _ = sync_single_payment_status(&db, &r).await;
+            }
+        }
+    });
+}
+
+async fn check_online_payment_status(
+    State(state): State<AppState>,
+    Path(rastreio): Path<String>,
+) -> ApiResult<Json<OnlinePaymentDto>> {
+    let Some(pay) = sync_single_payment_status(&state.db, &rastreio).await else {
+        return Err(AppError::NotFound("Cobrança online não encontrada".into()));
+    };
     Ok(Json(pay))
 }
 
@@ -1089,6 +1133,19 @@ async fn handle_webhook(
 
     if let (Some(rastreio), true) = (ext_ref, is_paid) {
         mark_payment_approved(&state.db, rastreio).await;
+    } else if let Some(data_id) = body
+        .pointer("/data/id")
+        .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string())))
+    {
+        if let Ok(Some(rastreio)) = sqlx::query_scalar::<_, String>(
+            "SELECT rastreio FROM deliv_online_payments WHERE external_id = ? LIMIT 1",
+        )
+        .bind(&data_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            let _ = sync_single_payment_status(&state.db, &rastreio).await;
+        }
     }
 
     Ok(Json(json!({ "ok": true })))

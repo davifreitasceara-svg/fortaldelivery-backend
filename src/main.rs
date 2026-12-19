@@ -48,6 +48,7 @@ async fn main() {
     let state = AppState { db: db.clone(), jwt_secret };
 
     // Inicia polling em segundo plano do iFood (a cada 30s) para lojas ativas
+    routes::payment_gateway::spawn_payment_reconciler(db.clone());
     routes::ifood::spawn_ifood_poller(db);
 
     let cors = CorsLayer::new()
