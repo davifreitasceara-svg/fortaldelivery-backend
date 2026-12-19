@@ -2165,7 +2165,7 @@ async fn save_loyalty_config(
     };
     let icone_clean = {
         let ic = p.cartao_icone.trim();
-        if ic.is_empty() { "★".to_string() } else { ic.chars().take(4).collect() }
+        if ic.is_empty() { "star".to_string() } else { ic.chars().take(16).collect() }
     };
     sqlx::query(
         r#"
