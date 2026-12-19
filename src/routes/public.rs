@@ -1568,13 +1568,32 @@ async fn place_order(
                     area_fee.unwrap_or(valor_distancia).max(0)
                 }
                 _ => {
-                    // "bairro"
-                    if let Some(bid) = payload.bairro_id {
+                    // "bairro": tenta por bairro_id e também por nome do bairro (case-insensitive)
+                    let by_id = if let Some(bid) = payload.bairro_id {
                         sqlx::query_scalar::<_, i32>(
                             "SELECT CAST(valor AS SIGNED) FROM deliv_entrega_bairro WHERE cliente_id = ? AND bairro_id = ? LIMIT 1",
                         )
                         .bind(store_id)
                         .bind(bid)
+                        .fetch_optional(&state.db)
+                        .await?
+                    } else {
+                        None
+                    };
+                    if let Some(v) = by_id {
+                        v
+                    } else if let Some(bname) = payload.bairro.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        sqlx::query_scalar::<_, i32>(
+                            r#"
+                            SELECT CAST(de.valor AS SIGNED)
+                            FROM deliv_entrega_bairro AS de
+                            JOIN deliv_bairros AS db ON db.id = de.bairro_id
+                            WHERE de.cliente_id = ? AND LOWER(TRIM(db.bairro)) = LOWER(TRIM(?))
+                            LIMIT 1
+                            "#,
+                        )
+                        .bind(store_id)
+                        .bind(bname)
                         .fetch_optional(&state.db)
                         .await?
                         .unwrap_or(valor_distancia)

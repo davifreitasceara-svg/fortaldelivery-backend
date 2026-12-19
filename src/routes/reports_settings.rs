@@ -28,6 +28,8 @@ pub fn router() -> Router<AppState> {
         .route("/settings/freight", put(save_freight))
         .route("/settings/areas", post(create_delivery_area))
         .route("/settings/areas/{id}", delete(delete_delivery_area))
+        .route("/settings/neighborhoods", post(create_neighborhood))
+        .route("/settings/neighborhoods/{id}", delete(delete_neighborhood))
         .route("/settings/neighborhood-fees", put(save_neighborhood_fees))
         .route("/settings/payments", put(save_payments))
         .route("/settings/printer", put(save_printer))
@@ -1395,6 +1397,121 @@ async fn save_freight(
 struct NeighborhoodFeeInput {
     bairro_id: i32,
     valor_cents: i32,
+}
+
+#[derive(Deserialize)]
+struct CreateNeighborhoodPayload {
+    bairro: String,
+    valor_cents: i32,
+}
+
+async fn create_neighborhood(
+    State(state): State<AppState>,
+    claims: Claims,
+    Json(p): Json<CreateNeighborhoodPayload>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let nome = p.bairro.trim();
+    if nome.is_empty() {
+        return Err(crate::error::AppError::BadRequest(
+            "Informe o nome do bairro.".into(),
+        ));
+    }
+    let valor = p.valor_cents.max(0);
+
+    let existing_id: Option<i32> = sqlx::query_scalar(
+        "SELECT id FROM deliv_bairros WHERE LOWER(TRIM(bairro)) = LOWER(TRIM(?)) LIMIT 1",
+    )
+    .bind(nome)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let bairro_id = if let Some(id) = existing_id {
+        id
+    } else {
+        let loc: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT cidade, estado FROM deliv_cliente WHERE id = ? LIMIT 1",
+        )
+        .bind(claims.cliente_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let (cidade, estado) = loc
+            .map(|(c, e)| {
+                (
+                    c.filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Fortaleza".to_string()),
+                    e.filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "CE".to_string()),
+                )
+            })
+            .unwrap_or_else(|| ("Fortaleza".to_string(), "CE".to_string()));
+
+        let res = sqlx::query(
+            "INSERT INTO deliv_bairros (bairro, cidade, estado, lat, lng) VALUES (?, ?, ?, '', '')",
+        )
+        .bind(nome)
+        .bind(&cidade)
+        .bind(&estado)
+        .execute(&state.db)
+        .await?;
+        res.last_insert_id() as i32
+    };
+
+    sqlx::query(
+        "DELETE FROM deliv_entrega_bairro WHERE cliente_id = ? AND bairro_id = ?",
+    )
+    .bind(claims.cliente_id)
+    .bind(bairro_id)
+    .execute(&state.db)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO deliv_entrega_bairro (cliente_id, bairro_id, valor) VALUES (?, ?, ?)",
+    )
+    .bind(claims.cliente_id)
+    .bind(bairro_id)
+    .bind(valor)
+    .execute(&state.db)
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bairro_id": bairro_id,
+        "bairro": nome,
+        "valor_cents": valor,
+    })))
+}
+
+async fn delete_neighborhood(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(bairro_id): Path<i32>,
+) -> ApiResult<Json<serde_json::Value>> {
+    sqlx::query(
+        "DELETE FROM deliv_entrega_bairro WHERE cliente_id = ? AND bairro_id = ?",
+    )
+    .bind(claims.cliente_id)
+    .bind(bairro_id)
+    .execute(&state.db)
+    .await?;
+
+    // Se nenhum outro restaurante usa este bairro, limpa de deliv_bairros
+    let refs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliv_entrega_bairro WHERE bairro_id = ?",
+    )
+    .bind(bairro_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1);
+    if refs == 0 {
+        let _ = sqlx::query("DELETE FROM deliv_bairros WHERE id = ?")
+            .bind(bairro_id)
+            .execute(&state.db)
+            .await;
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn save_neighborhood_fees(
