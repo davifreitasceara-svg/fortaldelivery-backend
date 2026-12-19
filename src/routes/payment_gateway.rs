@@ -930,8 +930,45 @@ async fn check_online_payment_status(
     let Some(mut pay) = load_online_payment_by_rastreio(&state.db, &rastreio).await else {
         return Err(AppError::NotFound("Cobrança online não encontrada".into()));
     };
-    if pay.status == "approved" {
+    if pay.status == "approved" || pay.status == "expired" {
         return Ok(Json(pay));
+    }
+
+    // Verifica limite de tempo de pagamento (Totem: 3 min | Cardápio Online: 10 min)
+    let age_and_totem: Option<(i64, i32)> = sqlx::query_as(
+        r#"
+        SELECT TIMESTAMPDIFF(SECOND, op.created_at, NOW()) AS elapsed_secs,
+               CASE WHEN p.dados_entrega LIKE '%Totem%' THEN 1 ELSE 0 END AS is_totem
+        FROM deliv_online_payments AS op
+        LEFT JOIN deliv_pedidos AS p ON p.rastreio = op.rastreio
+        WHERE op.rastreio = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(rastreio.trim())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((elapsed, is_totem)) = age_and_totem {
+        let max_secs = if is_totem == 1 { 180 } else { 600 };
+        if elapsed > max_secs {
+            let _ = sqlx::query(
+                "UPDATE deliv_online_payments SET status = 'expired' WHERE rastreio = ? AND status != 'approved'",
+            )
+            .bind(rastreio.trim())
+            .execute(&state.db)
+            .await;
+            let _ = sqlx::query(
+                "UPDATE deliv_pedidos SET status = 5 WHERE rastreio = ? AND status = 7",
+            )
+            .bind(rastreio.trim())
+            .execute(&state.db)
+            .await;
+            pay.status = "expired".to_string();
+            return Ok(Json(pay));
+        }
     }
 
     let cliente_id: Option<i32> = sqlx::query_scalar(
