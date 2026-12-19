@@ -1733,16 +1733,24 @@ pub async fn ensure_loyalty_tables(db: &sqlx::MySqlPool) {
         CREATE TABLE IF NOT EXISTS deliv_fidelidade_config (
             cliente_id INT PRIMARY KEY,
             ativo TINYINT(1) NOT NULL DEFAULT 0,
+            modo VARCHAR(20) NOT NULL DEFAULT 'pontos',
             pontos_por_real DECIMAL(8,2) NOT NULL DEFAULT 1.00,
             pontos_min_resgate INT NOT NULL DEFAULT 100,
             valor_desconto_cents INT NOT NULL DEFAULT 1000,
             max_desconto_percent INT NOT NULL DEFAULT 50,
-            validade_dias INT NOT NULL DEFAULT 180
+            validade_dias INT NOT NULL DEFAULT 180,
+            pedido_minimo_cents INT NOT NULL DEFAULT 0,
+            bonus_cadastro INT NOT NULL DEFAULT 0,
+            resgate_automatico TINYINT(1) NOT NULL DEFAULT 1
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
     )
     .execute(db)
     .await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS modo VARCHAR(20) NOT NULL DEFAULT 'pontos'").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS pedido_minimo_cents INT NOT NULL DEFAULT 0").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS bonus_cadastro INT NOT NULL DEFAULT 0").execute(db).await;
+    let _ = sqlx::query("ALTER TABLE deliv_fidelidade_config ADD COLUMN IF NOT EXISTS resgate_automatico TINYINT(1) NOT NULL DEFAULT 1").execute(db).await;
 
     let _ = sqlx::query(
         r#"
@@ -1782,22 +1790,42 @@ pub async fn ensure_loyalty_tables(db: &sqlx::MySqlPool) {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LoyaltyConfigDto {
     pub ativo: bool,
+    #[serde(default = "default_loyalty_modo")]
+    pub modo: String, // "carimbos" | "pontos"
     pub pontos_por_real: f64,
     pub pontos_min_resgate: i32,
     pub valor_desconto_cents: i32,
     pub max_desconto_percent: i32,
     pub validade_dias: i32,
+    #[serde(default)]
+    pub pedido_minimo_cents: i32,
+    #[serde(default)]
+    pub bonus_cadastro: i32,
+    #[serde(default = "default_loyalty_auto")]
+    pub resgate_automatico: bool,
+}
+
+fn default_loyalty_modo() -> String {
+    "pontos".to_string()
+}
+
+fn default_loyalty_auto() -> bool {
+    true
 }
 
 impl Default for LoyaltyConfigDto {
     fn default() -> Self {
         Self {
             ativo: false,
+            modo: "carimbos".to_string(),
             pontos_por_real: 1.0,
-            pontos_min_resgate: 100,
-            valor_desconto_cents: 1000,
-            max_desconto_percent: 50,
+            pontos_min_resgate: 10,
+            valor_desconto_cents: 2000,
+            max_desconto_percent: 100,
             validade_dias: 180,
+            pedido_minimo_cents: 2000,
+            bonus_cadastro: 1,
+            resgate_automatico: true,
         }
     }
 }
@@ -1807,8 +1835,8 @@ pub async fn get_loyalty_config_for_client(
     cliente_id: i32,
 ) -> LoyaltyConfigDto {
     ensure_loyalty_tables(db).await;
-    let row: Option<(i32, f64, i32, i32, i32, i32)> = sqlx::query_as(
-        "SELECT CAST(ativo AS SIGNED), CAST(pontos_por_real AS DOUBLE), pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias FROM deliv_fidelidade_config WHERE cliente_id = ? LIMIT 1",
+    let row: Option<(i32, String, f64, i32, i32, i32, i32, i32, i32, i32)> = sqlx::query_as(
+        "SELECT CAST(ativo AS SIGNED), COALESCE(NULLIF(modo, ''), 'pontos'), CAST(pontos_por_real AS DOUBLE), pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias, CAST(COALESCE(pedido_minimo_cents, 0) AS SIGNED), CAST(COALESCE(bonus_cadastro, 0) AS SIGNED), CAST(COALESCE(resgate_automatico, 1) AS SIGNED) FROM deliv_fidelidade_config WHERE cliente_id = ? LIMIT 1",
     )
     .bind(cliente_id)
     .fetch_optional(db)
@@ -1816,16 +1844,71 @@ pub async fn get_loyalty_config_for_client(
     .unwrap_or(None);
 
     match row {
-        Some((ativo, ppr, min_r, desc, max_p, val_d)) => LoyaltyConfigDto {
+        Some((ativo, modo, ppr, min_r, desc, max_p, val_d, pmin, bonus, auto_r)) => LoyaltyConfigDto {
             ativo: ativo == 1,
+            modo: if modo == "carimbos" { "carimbos".into() } else { "pontos".into() },
             pontos_por_real: ppr.max(0.0),
             pontos_min_resgate: min_r.max(1),
             valor_desconto_cents: desc.max(0),
             max_desconto_percent: max_p.clamp(1, 100),
             validade_dias: val_d.max(0),
+            pedido_minimo_cents: pmin.max(0),
+            bonus_cadastro: bonus.max(0),
+            resgate_automatico: auto_r != 0,
         },
         None => LoyaltyConfigDto::default(),
     }
+}
+
+pub async fn grant_welcome_loyalty_bonus(
+    db: &sqlx::MySqlPool,
+    cliente_id: i32,
+    user_id: i32,
+) -> i32 {
+    let cfg = get_loyalty_config_for_client(db, cliente_id).await;
+    if !cfg.ativo || cfg.bonus_cadastro <= 0 {
+        return 0;
+    }
+    let already: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliv_fidelidade_extrato WHERE cliente_id = ? AND user_id = ? AND tipo = 'boas_vindas'",
+    )
+    .bind(cliente_id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
+    if already > 0 {
+        return 0;
+    }
+    let bonus = cfg.bonus_cadastro;
+    let unit = if cfg.modo == "carimbos" { "carimbo(s)" } else { "ponto(s)" };
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO deliv_fidelidade_saldo (cliente_id, user_id, pontos, total_ganho, total_resgatado)
+        VALUES (?, ?, ?, ?, 0)
+        ON DUPLICATE KEY UPDATE
+          pontos = pontos + ?,
+          total_ganho = total_ganho + ?
+        "#,
+    )
+    .bind(cliente_id)
+    .bind(user_id)
+    .bind(bonus)
+    .bind(bonus)
+    .bind(bonus)
+    .bind(bonus)
+    .execute(db)
+    .await;
+    let _ = sqlx::query(
+        "INSERT INTO deliv_fidelidade_extrato (cliente_id, user_id, pedido_num, tipo, pontos, descricao) VALUES (?, ?, 0, 'boas_vindas', ?, ?)",
+    )
+    .bind(cliente_id)
+    .bind(user_id)
+    .bind(bonus)
+    .bind(format!("Bônus de boas-vindas: +{} {}", bonus, unit))
+    .execute(db)
+    .await;
+    bonus
 }
 
 pub async fn get_customer_loyalty_points(
@@ -1878,6 +1961,7 @@ pub async fn apply_loyalty_for_order(
         .execute(db)
         .await;
 
+        let unit_label = if cfg.modo == "carimbos" { "carimbos" } else { "pts" };
         let _ = sqlx::query(
             "INSERT INTO deliv_fidelidade_extrato (cliente_id, user_id, pedido_num, tipo, pontos, descricao) VALUES (?, ?, ?, 'resgate', ?, ?)",
         )
@@ -1885,12 +1969,19 @@ pub async fn apply_loyalty_for_order(
         .bind(user_id)
         .bind(pedido_num)
         .bind(-redeemed_points)
-        .bind(format!("Resgate de {} pts no pedido #{}", redeemed_points, pedido_num))
+        .bind(format!("Resgate de {} {} no pedido #{}", redeemed_points, unit_label, pedido_num))
         .execute(db)
         .await;
     }
 
-    let earned = ((paid_subtotal_cents.max(0) as f64 / 100.0) * cfg.pontos_por_real).floor() as i32;
+    let meets_min = cfg.pedido_minimo_cents <= 0 || paid_subtotal_cents >= cfg.pedido_minimo_cents;
+    let earned = if !meets_min {
+        0
+    } else if cfg.modo == "carimbos" {
+        1
+    } else {
+        ((paid_subtotal_cents.max(0) as f64 / 100.0) * cfg.pontos_por_real).floor() as i32
+    };
     if earned > 0 {
         let _ = sqlx::query(
             r#"
@@ -1910,6 +2001,11 @@ pub async fn apply_loyalty_for_order(
         .execute(db)
         .await;
 
+        let earn_desc = if cfg.modo == "carimbos" {
+            format!("Carimbo ganho no pedido #{}", pedido_num)
+        } else {
+            format!("Pontos ganhos no pedido #{}", pedido_num)
+        };
         let _ = sqlx::query(
             "INSERT INTO deliv_fidelidade_extrato (cliente_id, user_id, pedido_num, tipo, pontos, descricao) VALUES (?, ?, ?, 'ganho', ?, ?)",
         )
@@ -1917,7 +2013,7 @@ pub async fn apply_loyalty_for_order(
         .bind(user_id)
         .bind(pedido_num)
         .bind(earned)
-        .bind(format!("Pontos ganhos no pedido #{}", pedido_num))
+        .bind(earn_desc)
         .execute(db)
         .await;
     }
@@ -1973,27 +2069,36 @@ async fn save_loyalty_config(
     Json(p): Json<LoyaltyConfigDto>,
 ) -> ApiResult<Json<serde_json::Value>> {
     ensure_loyalty_tables(&state.db).await;
+    let modo_clean = if p.modo == "carimbos" { "carimbos" } else { "pontos" };
     sqlx::query(
         r#"
         INSERT INTO deliv_fidelidade_config
-            (cliente_id, ativo, pontos_por_real, pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+            (cliente_id, ativo, modo, pontos_por_real, pontos_min_resgate, valor_desconto_cents, max_desconto_percent, validade_dias, pedido_minimo_cents, bonus_cadastro, resgate_automatico)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             ativo = VALUES(ativo),
+            modo = VALUES(modo),
             pontos_por_real = VALUES(pontos_por_real),
             pontos_min_resgate = VALUES(pontos_min_resgate),
             valor_desconto_cents = VALUES(valor_desconto_cents),
             max_desconto_percent = VALUES(max_desconto_percent),
-            validade_dias = VALUES(validade_dias)
+            validade_dias = VALUES(validade_dias),
+            pedido_minimo_cents = VALUES(pedido_minimo_cents),
+            bonus_cadastro = VALUES(bonus_cadastro),
+            resgate_automatico = VALUES(resgate_automatico)
         "#,
     )
     .bind(claims.cliente_id)
     .bind(if p.ativo { 1 } else { 0 })
+    .bind(modo_clean)
     .bind(p.pontos_por_real.max(0.0))
     .bind(p.pontos_min_resgate.max(1))
     .bind(p.valor_desconto_cents.max(0))
     .bind(p.max_desconto_percent.clamp(1, 100))
     .bind(p.validade_dias.max(0))
+    .bind(p.pedido_minimo_cents.max(0))
+    .bind(p.bonus_cadastro.max(0))
+    .bind(if p.resgate_automatico { 1 } else { 0 })
     .execute(&state.db)
     .await?;
 

@@ -3175,6 +3175,7 @@ async fn register_or_login_customer(
     .await?;
 
     let new_id = res.last_insert_id() as i32;
+    let _ = crate::routes::reports_settings::grant_welcome_loyalty_bonus(&state.db, store_id, new_id).await;
     let user = CustomerUserRow {
         id: new_id,
         nome: nome.to_string(),
