@@ -1014,6 +1014,7 @@ async fn place_order(
         .to_string();
     let is_mesa = payload.tipo_entrega == "mesa" || !mesa_clean.is_empty();
     let is_balcao = payload.tipo_entrega == "balcao" || is_mesa;
+    let is_totem = payload.origem.as_deref() == Some("totem");
     let is_internal_balcao = payload.origem.as_deref() == Some("balcao")
         || !payload
             .attendant_name
@@ -1059,7 +1060,7 @@ async fn place_order(
     if !is_balcao && (phone.len() < 8 || effective_name.is_empty()) {
         return Err(AppError::BadRequest("Informe nome e telefone válidos".into()));
     }
-    if !is_mesa && !is_internal_balcao && payload.tipo_entrega == "balcao" {
+    if !is_mesa && !is_internal_balcao && !is_totem && payload.tipo_entrega == "balcao" {
         if effective_name.is_empty() || phone.len() < 8 {
             return Err(AppError::BadRequest(
                 "Para retirada no balcão, informe seu nome completo e telefone válidos.".into(),
@@ -1070,6 +1071,11 @@ async fn place_order(
                 "Para retirada no balcão, informe obrigatoriamente o nome completo e o telefone de quem vai retirar o pedido.".into(),
             ));
         }
+    }
+    if is_totem && effective_name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Informe seu nome para chamarmos sua senha no Totem.".into(),
+        ));
     }
 
     let store_id: i32 = sqlx::query_scalar("SELECT id FROM deliv_cliente WHERE sigla = ? AND ativo = 1 LIMIT 1")
