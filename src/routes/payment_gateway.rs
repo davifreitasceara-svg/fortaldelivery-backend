@@ -878,8 +878,8 @@ async fn mark_payment_approved(db: &MySqlPool, rastreio: &str) {
 
     // Marca também dentro do JSON dados_entrega do pedido para o painel exibir "PAGO ONLINE"
     // e libera o pedido (status 7 -> 1) para aparecer na tela de Novos Pedidos da loja!
-    let raw: Option<(i32, i32, i32, Option<String>)> = sqlx::query_as(
-        "SELECT pedido_num, cliente_id, CAST(status AS SIGNED), dados_entrega FROM deliv_pedidos WHERE rastreio = ? LIMIT 1",
+    let raw: Option<(i32, i32, i32, i32, Option<String>)> = sqlx::query_as(
+        "SELECT pedido_num, cliente_id, user_id, CAST(status AS SIGNED), dados_entrega FROM deliv_pedidos WHERE rastreio = ? LIMIT 1",
     )
     .bind(rastreio)
     .fetch_optional(db)
@@ -887,7 +887,7 @@ async fn mark_payment_approved(db: &MySqlPool, rastreio: &str) {
     .ok()
     .flatten();
 
-    if let Some((pnum, cid, prev_status, dados_str)) = raw {
+    if let Some((pnum, cid, uid, prev_status, dados_str)) = raw {
         let mut obj = dados_str
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -914,6 +914,28 @@ async fn mark_payment_approved(db: &MySqlPool, rastreio: &str) {
             .bind(pnum)
             .execute(db)
             .await;
+
+            // Credita carimbo/pontos do Cartão Fidelidade somente após pagamento online aprovado
+            let loyalty_logged_in = obj
+                .get("loyalty_logged_in")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let loyalty_eligible_cents = obj
+                .get("loyalty_eligible_cents")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            if loyalty_logged_in && uid > 0 {
+                let _ = crate::routes::reports_settings::apply_loyalty_for_order(
+                    db,
+                    cid,
+                    uid,
+                    pnum,
+                    loyalty_eligible_cents,
+                    0,
+                    true,
+                )
+                .await;
+            }
 
             let db_wa = db.clone();
             tokio::spawn(async move {

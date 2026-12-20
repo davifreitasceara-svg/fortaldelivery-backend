@@ -2017,6 +2017,7 @@ pub async fn apply_loyalty_for_order(
     pedido_num: i32,
     paid_subtotal_cents: i32,
     redeemed_points: i32,
+    credit_earned: bool,
 ) -> (i32, i32) {
     let cfg = get_loyalty_config_for_client(db, cliente_id).await;
     if !cfg.ativo {
@@ -2024,38 +2025,59 @@ pub async fn apply_loyalty_for_order(
     }
 
     if redeemed_points > 0 {
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO deliv_fidelidade_saldo (cliente_id, user_id, pontos, total_ganho, total_resgatado)
-            VALUES (?, ?, 0, 0, ?)
-            ON DUPLICATE KEY UPDATE
-              pontos = GREATEST(0, pontos - ?),
-              total_resgatado = total_resgatado + ?
-            "#,
-        )
-        .bind(cliente_id)
-        .bind(user_id)
-        .bind(redeemed_points)
-        .bind(redeemed_points)
-        .bind(redeemed_points)
-        .execute(db)
-        .await;
-
-        let unit_label = if cfg.modo == "carimbos" { "carimbos" } else { "pts" };
-        let _ = sqlx::query(
-            "INSERT INTO deliv_fidelidade_extrato (cliente_id, user_id, pedido_num, tipo, pontos, descricao) VALUES (?, ?, ?, 'resgate', ?, ?)",
+        let already_redeemed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliv_fidelidade_extrato WHERE cliente_id = ? AND user_id = ? AND pedido_num = ? AND tipo = 'resgate'",
         )
         .bind(cliente_id)
         .bind(user_id)
         .bind(pedido_num)
-        .bind(-redeemed_points)
-        .bind(format!("Resgate de {} {} no pedido #{}", redeemed_points, unit_label, pedido_num))
-        .execute(db)
-        .await;
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+        if already_redeemed == 0 {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO deliv_fidelidade_saldo (cliente_id, user_id, pontos, total_ganho, total_resgatado)
+                VALUES (?, ?, 0, 0, ?)
+                ON DUPLICATE KEY UPDATE
+                  pontos = GREATEST(0, pontos - ?),
+                  total_resgatado = total_resgatado + ?
+                "#,
+            )
+            .bind(cliente_id)
+            .bind(user_id)
+            .bind(redeemed_points)
+            .bind(redeemed_points)
+            .bind(redeemed_points)
+            .execute(db)
+            .await;
+
+            let unit_label = if cfg.modo == "carimbos" { "carimbos" } else { "pts" };
+            let _ = sqlx::query(
+                "INSERT INTO deliv_fidelidade_extrato (cliente_id, user_id, pedido_num, tipo, pontos, descricao) VALUES (?, ?, ?, 'resgate', ?, ?)",
+            )
+            .bind(cliente_id)
+            .bind(user_id)
+            .bind(pedido_num)
+            .bind(-redeemed_points)
+            .bind(format!("Resgate de {} {} no pedido #{}", redeemed_points, unit_label, pedido_num))
+            .execute(db)
+            .await;
+        }
     }
 
+    let already_earned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliv_fidelidade_extrato WHERE cliente_id = ? AND user_id = ? AND pedido_num = ? AND tipo = 'ganho'",
+    )
+    .bind(cliente_id)
+    .bind(user_id)
+    .bind(pedido_num)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
+
     let meets_min = cfg.pedido_minimo_cents <= 0 || paid_subtotal_cents >= cfg.pedido_minimo_cents;
-    let earned = if !meets_min {
+    let earned = if !credit_earned || already_earned > 0 || !meets_min {
         0
     } else if cfg.modo == "carimbos" {
         1

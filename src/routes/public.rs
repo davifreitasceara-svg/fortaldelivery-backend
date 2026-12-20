@@ -1636,12 +1636,29 @@ async fn place_order(
         }
     }
 
-    // Fidelidade: somente clientes logados podem resgatar e acumular no Cartão Fidelidade
-    let is_loyalty_logged_in = payload
+    // Fidelidade: valida criptograficamente a sessão do cliente logado
+    let is_loyalty_logged_in = if let Some(tok) = payload
         .customer_session_token
         .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !phone.is_empty() && phone != "00000000000" {
+            if let Some(u_row) = find_customer_by_digits(&state.db, store_id, &phone).await? {
+                u_row
+                    .senha_hash
+                    .as_deref()
+                    .map(|h| !h.trim().is_empty() && tok == customer_session_token(store_id, u_row.id, h))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     let mut loyalty_points_redeemed: i32 = 0;
     let mut loyalty_discount_cents: i32 = 0;
@@ -1973,6 +1990,7 @@ async fn place_order(
         _ => comp_raw.clone(),
     };
 
+    let loyalty_eligible_cents = (subtotal_cents - desconto_cents).max(0);
     let dados_entrega_json = if effective_tipo_entrega == "entrega" {
         json!({
             "endereco": payload.endereco.unwrap_or_default(),
@@ -1990,6 +2008,8 @@ async fn place_order(
             "agendamento_data": agend_data_clean,
             "agendamento_hora": agend_hora_clean,
             "agendamento_label": agendamento_label,
+            "loyalty_logged_in": is_loyalty_logged_in,
+            "loyalty_eligible_cents": loyalty_eligible_cents,
         })
         .to_string()
     } else if is_mesa {
@@ -1999,6 +2019,8 @@ async fn place_order(
             "atendente": attendant_clean,
             "pagamento_registrado": payload.payment_registered.unwrap_or(false),
             "complemento": payload.complemento.unwrap_or_default(),
+            "loyalty_logged_in": is_loyalty_logged_in,
+            "loyalty_eligible_cents": loyalty_eligible_cents,
         })
         .to_string()
     } else {
@@ -2023,6 +2045,8 @@ async fn place_order(
             "agendamento_data": agend_data_clean,
             "agendamento_hora": agend_hora_clean,
             "agendamento_label": agendamento_label,
+            "loyalty_logged_in": is_loyalty_logged_in,
+            "loyalty_eligible_cents": loyalty_eligible_cents,
         })
         .to_string()
     };
@@ -2150,17 +2174,36 @@ async fn place_order(
         });
     }
 
+    // Se o pedido for pagamento online (status 7), só deduz resgate agora;
+    // o ganho de carimbo/pontos só entra quando o pagamento for realmente confirmado (mark_payment_approved).
     let loyalty_points_earned = if is_loyalty_logged_in && !phone.is_empty() && phone != "00000000000" {
-        let (earned, _) = crate::routes::reports_settings::apply_loyalty_for_order(
-            &state.db,
-            store_id,
-            user_id,
-            pedido_num,
-            (subtotal_cents - desconto_cents).max(0),
-            loyalty_points_redeemed,
-        )
-        .await;
-        earned
+        if is_online_gateway_order {
+            if loyalty_points_redeemed > 0 {
+                let _ = crate::routes::reports_settings::apply_loyalty_for_order(
+                    &state.db,
+                    store_id,
+                    user_id,
+                    pedido_num,
+                    0,
+                    loyalty_points_redeemed,
+                    false,
+                )
+                .await;
+            }
+            0
+        } else {
+            let (earned, _) = crate::routes::reports_settings::apply_loyalty_for_order(
+                &state.db,
+                store_id,
+                user_id,
+                pedido_num,
+                loyalty_eligible_cents,
+                loyalty_points_redeemed,
+                true,
+            )
+            .await;
+            earned
+        }
     } else {
         0
     };
